@@ -1,0 +1,44 @@
+name: scom_agent
+version: 1.0.0
+database:
+  db_path: "scom_metrics.db"
+  rolling_window_days: 2
+  interval_seconds: 300
+forecasting:
+  prediction_length: 12
+  model_id: "amazon/chronos-bolt-tiny"
+  force_mock: false
+pilot_servers:
+  - "pilot-srv-01.prod.local"
+  - "pilot-srv-02.prod.local"
+  - "pilot-srv-03.prod.local"
+  - "pilot-srv-04.prod.local"
+  - "pilot-srv-05.prod.local"
+metrics:
+  cpu_utilization:
+    unit: "%"
+    min_val: 0.0
+    max_val: 100.0
+    baseline_range:
+      - 20.0
+      - 45.0
+    diurnal_amplitude: 15.0
+    anomaly_chance: 0.02
+  memory_utilization:
+    unit: "%"
+    min_val: 0.0
+    max_val: 100.0
+    baseline_range:
+      - 55.0
+      - 75.0
+    diurnal_amplitude: 5.0
+    anomaly_chance: 0.005
+  disk_io_rate:
+    unit: "MB/s"
+    min_val: 0.0
+    max_val: 500.0
+    baseline_range:
+      - 10.0
+      - 50.0
+    diurnal_amplitude: 25.0
+    anomaly_chance: 0.03

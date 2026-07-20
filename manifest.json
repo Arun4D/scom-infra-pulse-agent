@@ -1,0 +1,13 @@
+{
+  "name": "scom_agent",
+  "version": "1.0.0",
+  "description": "Agentic SCOM Metric Predictor using amazon/chronos-bolt-tiny and SQLite with rolling FIFO window",
+  "author": "AI Platform Team",
+  "entry_point": "main.py",
+  "agent_class": "SCOMPulseAgent",
+  "capabilities": [
+    "predict_scom_metrics",
+    "simulate_scom_data",
+    "prune_rolling_window"
+  ]
+}

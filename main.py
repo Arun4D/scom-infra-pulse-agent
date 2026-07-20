@@ -1,23 +1,35 @@
 #!/usr/bin/env python3
 """
-SCOM Infra Pulse Agent - Agentic SCOM Metric Predictor
-Main entrypoint containing the pilot ingestion, rolling deletion, and SLM forecasting loops.
+SCOM Infra Pulse Agent - Agentic SCOM Metric Predictor.
+This file implements the IAgent plugin interface similar to the slm-enterprise-ai-platform agent structure,
+while preserving standalone execution capabilities.
 """
 
 import argparse
 import datetime
+import json
 import logging
 import os
-import random
-import sqlite3
 import sys
 import time
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Tuple
 
 import numpy as np
 import pandas as pd
 
-# Configure logging with standard production-ready formatting
+# Load SCOM tools and configs
+from tools import (
+    DatabaseManager,
+    SCOMChronosPredictor,
+    SCOMDataSimulator,
+    METRIC_CONFIGS,
+    PILOT_SERVERS,
+    ROLLING_WINDOW_DAYS,
+    ROLLING_WINDOW_SECONDS,
+)
+from prompts import SCOM_EXPLAINER_SYSTEM_PROMPT, SCOM_EXPLAINER_USER_PROMPT
+
+# Configure logging
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -28,339 +40,386 @@ logging.basicConfig(
 )
 logger = logging.getLogger("scom-agent")
 
-
-# =====================================================================
-# Configuration & Constants
-# =====================================================================
-PILOT_SERVERS = [
-    "pilot-srv-01.prod.local",
-    "pilot-srv-02.prod.local",
-    "pilot-srv-03.prod.local",
-    "pilot-srv-04.prod.local",
-    "pilot-srv-05.prod.local"
-]
-
-METRIC_CONFIGS = {
-    "cpu_utilization": {
-        "unit": "%",
-        "min_val": 0.0,
-        "max_val": 100.0,
-        "baseline_range": (20.0, 45.0),
-        "diurnal_amplitude": 15.0,
-        "anomaly_chance": 0.02
-    },
-    "memory_utilization": {
-        "unit": "%",
-        "min_val": 0.0,
-        "max_val": 100.0,
-        "baseline_range": (55.0, 75.0),
-        "diurnal_amplitude": 5.0,
-        "anomaly_chance": 0.005
-    },
-    "disk_io_rate": {
-        "unit": "MB/s",
-        "min_val": 0.0,
-        "max_val": 500.0,
-        "baseline_range": (10.0, 50.0),
-        "diurnal_amplitude": 25.0,
-        "anomaly_chance": 0.03
-    }
-}
-
-ROLLING_WINDOW_DAYS = 2
-ROLLING_WINDOW_SECONDS = ROLLING_WINDOW_DAYS * 24 * 60 * 60  # 172,800 seconds
+# Attempt to import platform base class; fallback to dummy class if running standalone
+try:
+    from app.services.plugin_manager import IAgent
+except ImportError:
+    class IAgent:  # type: ignore
+        """Fallback base class when run outside the Enterprise AI Platform."""
+        pass
 
 
 # =====================================================================
-# Database Layer
+# SCOM Pulse Agent Plugin Class (Platform Re-usable Structure)
 # =====================================================================
-class DatabaseManager:
-    """Manages SQLite operations for SCOM metrics and forecasting results."""
+class SCOMPulseAgent(IAgent):
+    """
+    SCOM Pulse Agent plugin implementing capabilities to forecast and
+    diagnose System Center Operations Manager infrastructure health trends.
+    """
 
-    def __init__(self, db_path: str):
-        self.db_path = db_path
-        self.init_db()
+    def __init__(self):
+        self.name = "scom_agent"
+        self.version = "1.0.0"
+        self._slm_service: Any = None
+        self.db_manager = DatabaseManager()
+        self.predictor = None
 
-    def get_connection(self) -> sqlite3.Connection:
-        return sqlite3.connect(self.db_path)
+    def set_slm_service(self, service: Any) -> None:
+        """Receive platform-injected SLM Service."""
+        self._slm_service = service
 
-    def init_db(self):
-        """Initializes database tables and performance indices."""
-        logger.info(f"Initializing SQLite database at: {self.db_path}")
-        with self.get_connection() as conn:
-            cursor = conn.cursor()
-            
-            # Metrics table
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS metrics (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    server_name TEXT NOT NULL,
-                    metric_name TEXT NOT NULL,
-                    timestamp INTEGER NOT NULL,
-                    value REAL NOT NULL
-                )
-            """)
-            
-            # Forecasts table
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS forecasts (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    server_name TEXT NOT NULL,
-                    metric_name TEXT NOT NULL,
-                    forecast_generated_at INTEGER NOT NULL,
-                    target_timestamp INTEGER NOT NULL,
-                    predicted_p10 REAL NOT NULL,
-                    predicted_p50 REAL NOT NULL,
-                    predicted_p90 REAL NOT NULL
-                )
-            """)
-            
-            # Performance Indices for fast querying and range-based pruning
-            cursor.execute("CREATE INDEX IF NOT EXISTS idx_metrics_lookup ON metrics(server_name, metric_name, timestamp)")
-            cursor.execute("CREATE INDEX IF NOT EXISTS idx_metrics_timestamp ON metrics(timestamp)")
-            cursor.execute("CREATE INDEX IF NOT EXISTS idx_forecasts_lookup ON forecasts(server_name, metric_name, target_timestamp)")
-            
-            conn.commit()
-        logger.info("Database schemas and indices verified successfully.")
+    def can_handle(self, intent: str) -> bool:
+        """Check if this agent is designed to handle the user's intent."""
+        normalized = intent.lower()
+        keywords = {
+            "scom", "metric", "cpu_utilization", "memory_utilization", 
+            "disk_io", "forecast", "chronos", "predictor", "pulse"
+        }
+        
+        # Local keyword match
+        if any(kw in normalized for kw in keywords):
+            return True
 
-    def insert_metrics_batch(self, data_points: List[Tuple[str, str, int, float]]):
-        """Inserts multiple metric records efficiently using a transaction."""
-        if not data_points:
-            return
-        with self.get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.executemany(
-                "INSERT INTO metrics (server_name, metric_name, timestamp, value) VALUES (?, ?, ?, ?)",
-                data_points
+        # Use SLM classification if available
+        if self._slm_service is not None and getattr(self._slm_service, "available", False):
+            result = self._slm_service.classify_intent_sync(
+                intent,
+                [
+                    ("scom_agent", "Ingest and forecast SCOM server metrics, CPU/memory trend predictions, anomalies"),
+                    ("other_agent", "Other tasks not related to server metrics or SCOM systems")
+                ]
             )
-            conn.commit()
+            if result == "scom_agent":
+                return True
 
-    def prune_old_metrics(self, current_time_epoch: int) -> int:
-        """Deletes metrics older than the rolling 2-day FIFO window threshold."""
-        cutoff_time = current_time_epoch - ROLLING_WINDOW_SECONDS
-        with self.get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute("DELETE FROM metrics WHERE timestamp < ?", (cutoff_time,))
-            deleted_rows = cursor.rowcount
-            conn.commit()
-        return deleted_rows
+        return False
 
-    def fetch_historical_series(self, server_name: str, metric_name: str, since_timestamp: int) -> pd.DataFrame:
-        """Fetches the time-series history for a specific server and metric."""
-        query = """
-            SELECT timestamp, value 
-            FROM metrics 
-            WHERE server_name = ? AND metric_name = ? AND timestamp >= ? 
-            ORDER BY timestamp ASC
-        """
-        with self.get_connection() as conn:
-            df = pd.read_sql_query(query, conn, params=(server_name, metric_name, since_timestamp))
-        return df
+    async def plan(self, intent: str, context: dict) -> dict:
+        """Decompose incoming request into discrete ingestion, pruning, or forecasting tasks."""
+        logger.info(f"SCOM Agent planning for: '{intent}'")
+        normalized = intent.lower()
+        
+        action = "forecast"
+        steps = [
+            "Initialize connection to SQLite database",
+            "Fetch recent SCOM server metric history",
+            "Align series values to a uniform 5-minute sampling grid",
+            "Run Amazon Chronos-Bolt-Tiny SLM forecasting",
+            "Store generated forecasts and return diagnostic assessment"
+        ]
+        
+        if "ingest" in normalized or "simulate" in normalized:
+            action = "ingestion"
+            steps = [
+                "Generate SCOM metric points for 5 pilot servers",
+                "Batch write points to SQLite database",
+                "Apply rolling 2-day FIFO database pruning rules"
+            ]
+        elif "prune" in normalized or "delete" in normalized:
+            action = "pruning"
+            steps = [
+                "Calculate cutoff timestamp for rolling 2-day window",
+                "Prune metrics table using FIFO constraints"
+            ]
 
-    def insert_forecasts_batch(self, forecast_rows: List[Tuple[str, str, int, int, float, float, float]]):
-        """Inserts generated forecasts in a transaction."""
-        if not forecast_rows:
-            return
-        with self.get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.executemany(
-                """
-                INSERT INTO forecasts 
-                (server_name, metric_name, forecast_generated_at, target_timestamp, predicted_p10, predicted_p50, predicted_p90) 
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                forecast_rows
-            )
-            conn.commit()
+        return {
+            "status": "success",
+            "steps": steps,
+            "context": {
+                "action": action,
+                "query": intent,
+                "server_name": context.get("server_name") or self._extract_server(normalized),
+                "metric_name": context.get("metric_name") or self._extract_metric(normalized),
+                "db_path": context.get("db_path") or "scom_metrics.db"
+            }
+        }
 
+    async def execute(self, plan: dict) -> dict:
+        """Executes the mapped SCOM agent tasks."""
+        if plan.get("status") != "success":
+            return {"status": "failed", "error": "Invalid plan input"}
 
-# =====================================================================
-# Ingestion & Data Generation Simulator
-# =====================================================================
-class SCOMDataSimulator:
-    """Simulates production SCOM metric streams with diurnal waves and anomalies."""
+        ctx = plan.get("context", {})
+        action = ctx.get("action", "forecast")
+        
+        # Ensure predictor is initialized
+        if self.predictor is None:
+            self.predictor = SCOMChronosPredictor()
 
-    @staticmethod
-    def generate_value(server_name: str, metric_name: str, timestamp_epoch: int) -> float:
-        config = METRIC_CONFIGS[metric_name]
-        
-        # Consistent seed mapping based on server and metric name to preserve baseline uniqueness
-        srv_seed = sum(ord(c) for c in server_name)
-        metric_seed = sum(ord(c) for c in metric_name)
-        random.seed(srv_seed + metric_seed + (timestamp_epoch // 86400)) # daily drift seed
-        
-        # Baselines
-        base_low, base_high = config["baseline_range"]
-        baseline = random.uniform(base_low, base_high)
-        
-        # Diurnal pattern (sine wave mimicking daily resource usage cycles peaking around 2 PM local)
-        dt = datetime.datetime.fromtimestamp(timestamp_epoch, tz=datetime.timezone.utc)
-        hour_fraction = dt.hour + dt.minute / 60.0
-        diurnal_effect = np.sin((hour_fraction - 14.0) * np.pi / 12.0) * config["diurnal_amplitude"]
-        
-        # High frequency noise
-        noise = np.random.normal(0.0, 2.0)
-        
-        # Value calculation
-        val = baseline + diurnal_effect + noise
-        
-        # Anomaly generation (occasional metric spikes)
-        random.seed(timestamp_epoch)
-        if random.random() < config["anomaly_chance"]:
-            # Induce a spike (e.g. server backups or sudden application workload)
-            val += random.uniform(30.0, 50.0)
-            logger.info(f"[SIMULATOR] Induced metric anomaly (spike) on {server_name} - {metric_name}")
+        # Database re-bound if custom path passed
+        if ctx.get("db_path") and ctx["db_path"] != self.db_manager.db_path:
+            self.db_manager = DatabaseManager(ctx["db_path"])
+
+        current_time = int(time.time())
+
+        if action == "ingestion":
+            live_batch = SCOMDataSimulator.generate_batch(current_time)
+            self.db_manager.insert_metrics_batch(live_batch)
+            pruned_count = self.db_manager.prune_old_metrics(current_time)
             
-        # Hard limits clamping
-        val = max(config["min_val"], min(config["max_val"], val))
-        return float(val)
+            return {
+                "status": "success",
+                "result": {
+                    "action": "ingestion",
+                    "inserted_records": len(live_batch),
+                    "pruned_records": pruned_count,
+                    "timestamp": current_time
+                }
+            }
 
-    @classmethod
-    def generate_batch(cls, timestamp_epoch: int) -> List[Tuple[str, str, int, float]]:
-        batch = []
-        for server in PILOT_SERVERS:
-            for metric in METRIC_CONFIGS.keys():
-                val = cls.generate_value(server, metric, timestamp_epoch)
-                batch.append((server, metric, timestamp_epoch, val))
-        return batch
+        elif action == "pruning":
+            pruned_count = self.db_manager.prune_old_metrics(current_time)
+            return {
+                "status": "success",
+                "result": {
+                    "action": "pruning",
+                    "pruned_records": pruned_count,
+                    "timestamp": current_time
+                }
+            }
 
-    @classmethod
-    def backfill_history(cls, db_manager: DatabaseManager, days: int, interval_sec: int):
-        """Pre-populates the database with historical data to seed the Chronos model context."""
-        logger.info(f"Backfilling {days} days of historical pilot data at {interval_sec}-sec intervals...")
-        now_epoch = int(time.time())
-        start_epoch = now_epoch - (days * 24 * 60 * 60)
-        
-        current_epoch = start_epoch
-        batch_size = 5000
-        batch_accumulator = []
-        
-        while current_epoch <= now_epoch:
-            points = cls.generate_batch(current_epoch)
-            batch_accumulator.extend(points)
+        else: # "forecast" action
+            server = ctx.get("server_name") or PILOT_SERVERS[0]
+            metric = ctx.get("metric_name") or list(METRIC_CONFIGS.keys())[0]
             
-            if len(batch_accumulator) >= batch_size:
-                db_manager.insert_metrics_batch(batch_accumulator)
-                batch_accumulator.clear()
-                
-            current_epoch += interval_sec
+            # Fetch last 2 days metrics
+            since_epoch = current_time - ROLLING_WINDOW_SECONDS
+            df = self.db_manager.fetch_historical_series(server, metric, since_epoch)
             
-        if batch_accumulator:
-            db_manager.insert_metrics_batch(batch_accumulator)
+            if df.empty or len(df) < 12:
+                return {
+                    "status": "failed",
+                    "error": f"Insufficient historical series for {server} - {metric} (found {len(df)} points, need >= 12)"
+                }
             
-        logger.info("Backfill complete.")
+            # 5-Min rolling window alignment strategy
+            df['datetime'] = pd.to_datetime(df['timestamp'], unit='s')
+            df.set_index('datetime', inplace=True)
+            resampled = df['value'].resample('300S').mean()
+            aligned_series = resampled.interpolate(method='linear').ffill().bfill()
+            context_data = aligned_series.tolist()
+            
+            # Enforce max context size
+            max_context_size = 576  # 2 days / 5 min
+            if len(context_data) > max_context_size:
+                context_data = context_data[-max_context_size:]
 
-
-# =====================================================================
-# ML Inference Pipeline (Chronos-Bolt-Tiny)
-# =====================================================================
-class SCOMChronosPredictor:
-    """Manages the SLM Pipeline loading, model inference, and output quantile processing."""
-
-    def __init__(self, force_mock: bool = False):
-        self.use_mock = force_mock
-        self.pipeline = None
-        
-        if not self.use_mock:
-            try:
-                import torch
-                from chronos import BaseChronosPipeline
-                
-                logger.info("Initializing SLM pipeline: amazon/chronos-bolt-tiny")
-                device = "cuda" if torch.cuda.is_available() else "cpu"
-                logger.info(f"Hardware accelerator target: {device.upper()}")
-                
-                self.pipeline = BaseChronosPipeline.from_pretrained(
-                    "amazon/chronos-bolt-tiny",
-                    device_map=device,
-                    torch_dtype=torch.float32 if device == "cpu" else torch.bfloat16
-                )
-                logger.info("Model weights loaded into memory successfully.")
-            except ImportError:
-                logger.warning(
-                    "chronos-forecasting or torch dependencies are missing. "
-                    "Enabling mock forecasting fallback engine for evaluation."
-                )
-                self.use_mock = True
-            except Exception as e:
-                logger.warning(
-                    f"Could not load HuggingFace weights ({e}). "
-                    "Falling back to local simulation engine."
-                )
-                self.use_mock = True
-
-    def predict(self, context_values: List[float], prediction_length: int) -> Dict[str, List[float]]:
-        """
-        Generates predictions for a specific time-series.
-        Returns: Dict containing quantile keys: 'p10', 'p50', 'p90'
-        """
-        if self.use_mock:
-            # High-fidelity mock forecasting using local stats + auto-regressive path simulation
-            import numpy as np
-            history = np.array(context_values)
+            # Run prediction
+            prediction_length = 12 # next 1 hour (12 * 5min)
+            forecast = self.predictor.predict(context_data, prediction_length=prediction_length)
             
-            if len(history) < 2:
-                last_val = 50.0
-                trend = 0.0
-            else:
-                last_val = history[-1]
-                # Compute exponential moving average trend
-                weights = np.exp(np.linspace(-1, 0, len(history)))
-                weights /= weights.sum()
-                trend = np.sum(np.gradient(history) * weights)
-            
-            # Constrain trend to prevent exploding divergence
-            trend = max(-0.5, min(0.5, trend))
-            
-            p50 = []
-            curr = last_val
+            # Archive forecast records
+            forecast_rows = []
+            last_timestamp = int(aligned_series.index[-1].timestamp())
             for idx in range(prediction_length):
-                curr = curr + trend + np.random.normal(0.0, 1.2)
-                # Keep prediction within physical bounds
-                curr = max(0.0, min(100.0, curr))
-                p50.append(curr)
-                
-            # Simulate quantile uncertainty bands widening with the forecast horizon
-            p10 = [max(0.0, val - (3.0 + i * 0.4)) for i, val in enumerate(p50)]
-            p90 = [min(100.0, val + (3.0 + i * 0.4)) for i, val in enumerate(p50)]
+                target_time = last_timestamp + ((idx + 1) * 300)
+                forecast_rows.append((
+                    server,
+                    metric,
+                    current_time,
+                    target_time,
+                    forecast["p10"][idx],
+                    forecast["p50"][idx],
+                    forecast["p90"][idx]
+                ))
+            self.db_manager.insert_forecasts_batch(forecast_rows)
             
-            # Simulate pipeline processing latency
-            time.sleep(0.05)
-            
-            return {"p10": p10, "p50": p50, "p90": p90}
-            
+            # Generate SLM Diagnostics explanation if platform LLM service is active
+            diagnostics = await self._generate_diagnostics(server, metric, context_data, forecast)
+
+            return {
+                "status": "success",
+                "result": {
+                    "action": "forecast",
+                    "server_name": server,
+                    "metric_name": metric,
+                    "unit": METRIC_CONFIGS[metric]["unit"],
+                    "history": {
+                        "mean": float(np.mean(context_data)),
+                        "max": float(np.max(context_data)),
+                        "min": float(np.min(context_data)),
+                        "last": float(context_data[-1])
+                    },
+                    "forecast": {
+                        "p10": forecast["p10"],
+                        "p50": forecast["p50"],
+                        "p90": forecast["p90"]
+                    },
+                    "diagnostics": diagnostics
+                }
+            }
+
+    async def summarize(self, result: dict) -> str:
+        """Generates a Markdown diagnostic report summary of execution results."""
+        if result.get("status") != "success":
+            return f"### SCOM Pulse Agent Error\n\nExecution failed: {result.get('error', 'Unknown Error')}"
+
+        data = result.get("result", {})
+        action = data.get("action")
+
+        if action == "ingestion":
+            return (
+                f"### SCOM Ingestion Summary\n\n"
+                f"* **Status**: Metrics Ingested Successfully\n"
+                f"* **Records Added**: {data['inserted_records']}\n"
+                f"* **FIFO Pruned**: {data['pruned_records']} obsolete rows removed\n"
+                f"* **Database Epoch**: {data['timestamp']}"
+            )
+        elif action == "pruning":
+            return (
+                f"### SCOM Database Maintenance\n\n"
+                f"* **Action**: 2-Day FIFO Rolling Deletion\n"
+                f"* **Rows Pruned**: {data['pruned_records']} records removed from metrics store"
+            )
         else:
-            import torch
+            hist = data["history"]
+            fc = data["forecast"]
+            unit = data["unit"]
             
-            # Prepare tensor input. Chronos expects input tensor format: [num_series, context_length]
-            context_tensor = torch.tensor([context_values], dtype=torch.float32)
-            
-            with torch.no_grad():
-                # Perform model prediction
-                # BaseChronosPipeline returns forecasts of shape [num_series, num_samples, prediction_length]
-                forecast_tensor = self.pipeline.predict(context_tensor, prediction_length=prediction_length)
+            # Construct a small text representation of prediction
+            fc_lines = []
+            for i, p50_val in enumerate(fc["p50"][:4]): # first 20 minutes
+                time_offset = (i + 1) * 5
+                fc_lines.append(f"  * +{time_offset} mins: {p50_val:.1f}{unit} (Range: {fc['p10'][i]:.1f} - {fc['p90'][i]:.1f})")
+            fc_summary = "\n".join(fc_lines)
+
+            summary_md = (
+                f"## SCOM Diagnostic Report: {data['server_name']} - {data['metric_name']}\n\n"
+                f"### Metric Overview\n"
+                f"* **Last Observed Value**: {hist['last']:.2f}{unit}\n"
+                f"* **Historical Peak (2-Day)**: {hist['max']:.2f}{unit}\n"
+                f"* **Historical Mean (2-Day)**: {hist['mean']:.2f}{unit}\n\n"
+                f"### Chronos Forecast Summary (Next 20 Mins)\n"
+                f"{fc_summary}\n\n"
+                f"{data['diagnostics']}"
+            )
+            return summary_md
+
+    def _extract_server(self, query: str) -> str:
+        for s in PILOT_SERVERS:
+            if s.split(".")[0] in query:
+                return s
+        return PILOT_SERVERS[0]
+
+    def _extract_metric(self, query: str) -> str:
+        for m in METRIC_CONFIGS.keys():
+            if m in query or m.replace("_", " ") in query:
+                return m
+        return "cpu_utilization"
+
+    async def _generate_diagnostics(self, server: str, metric: str, context_data: List[float], forecast: dict) -> str:
+        """Call platform SLM Service to generate diagnostic assessments, or fallback to local heuristics."""
+        hist_mean = float(np.mean(context_data))
+        hist_max = float(np.max(context_data))
+        hist_min = float(np.min(context_data))
+        last_val = float(context_data[-1])
+        pred_mean = float(np.mean(forecast["p50"]))
+        pred_p10 = float(np.mean(forecast["p10"]))
+        pred_p90 = float(np.mean(forecast["p90"]))
+        pred_max_p90 = float(np.max(forecast["p90"]))
+        unit = METRIC_CONFIGS[metric]["unit"]
+
+        formatted_user = SCOM_EXPLAINER_USER_PROMPT.format(
+            server_name=server,
+            metric_name=metric,
+            unit=unit,
+            hist_mean=hist_mean,
+            hist_max=hist_max,
+            hist_min=hist_min,
+            last_val=last_val,
+            pred_mean=pred_mean,
+            pred_p10=pred_p10,
+            pred_p90=pred_p90,
+            pred_max_p90=pred_max_p90
+        )
+
+        # If platform LLM service is available, invoke it
+        if self._slm_service is not None and getattr(self._slm_service, "available", False):
+            try:
+                response = await self._slm_service.call_llm_async(
+                    system_prompt=SCOM_EXPLAINER_SYSTEM_PROMPT,
+                    user_prompt=formatted_user
+                )
+                return response
+            except Exception as e:
+                logger.error(f"Platform SLM call failed: {e}")
+
+        # Static rule-based diagnostics fallback (Offline/CLI mode)
+        threat_level = "Low"
+        risks = []
+        mitigations = []
+
+        if metric == "cpu_utilization":
+            if pred_max_p90 > 90.0:
+                threat_level = "High"
+                risks.append("Steep workload trends suggest the CPU will hit saturating limits (90%+) within the hour.")
+                mitigations.extend([
+                    "Identify heavy user threads using SCOM Task 'Get List of Running Processes'.",
+                    "Verify if server requires scale-up (vCPU allocation increase).",
+                    "Reschedule cluster background processes or backup tasks."
+                ])
+            elif pred_mean > 70.0:
+                threat_level = "Medium"
+                risks.append("Sustained high utilization forecasted. Performance headroom is constrained.")
+                mitigations.extend([
+                    "Examine Application Pools for memory leaks or thread locking.",
+                    "Verify SCOM alert rule configuration to avoid alert storms."
+                ])
+            else:
+                risks.append("System load is running within normal corporate operational margins.")
+                mitigations.append("Maintain standard active performance monitoring.")
                 
-                # Reshape and extract sample distribution to construct quantiles
-                samples = forecast_tensor[0].cpu().numpy() # [num_samples, prediction_length]
-                p10 = np.percentile(samples, 10, axis=0).tolist()
-                p50 = np.percentile(samples, 50, axis=0).tolist()
-                p90 = np.percentile(samples, 90, axis=0).tolist()
+        elif metric == "memory_utilization":
+            if pred_max_p90 > 95.0:
+                threat_level = "High"
+                risks.append("Critical risk of Out-Of-Memory (OOM) crashes and system paging. Swapping will cause latency spikes.")
+                mitigations.extend([
+                    "Inspect Java Virtual Machine heap allocations or database buffer caches.",
+                    "Force a memory dump of culprit processes or recycle resource-heavy Application Pools."
+                ])
+            elif pred_mean > 85.0:
+                threat_level = "Medium"
+                risks.append("Elevated persistent memory consumption. Minimal buffer remains for burst operations.")
+                mitigations.append("Monitor swap memory metrics and identify caching allocation leaks.")
+            else:
+                risks.append("Memory footprint remains within safe operational baselines.")
+                mitigations.append("No active mitigations required.")
                 
-                return {"p10": p10, "p50": p50, "p90": p90}
+        else: # disk_io_rate
+            if pred_max_p90 > 400.0:
+                threat_level = "High"
+                risks.append("Projected disk write IOPS are peaking, threatening disk controller queue queues.")
+                mitigations.extend([
+                    "Identify culprit filesystems using SCOM Task 'Check Disk Usage'.",
+                    "Verify database query execution plans for full table scans.",
+                    "Inspect system logs for rapid write log-rotation cycles."
+                ])
+            elif pred_mean > 250.0:
+                threat_level = "Medium"
+                risks.append("Elevated disk I/O activity. May cause minor transactional commit delays.")
+                mitigations.append("Check filesystem fragmentation and check if database transactional logs need shrinking.")
+            else:
+                risks.append("Disk input/output rates are healthy and stable.")
+                mitigations.append("Ensure storage volume health checks continue.")
+
+        mitigations_str = "\n".join([f"* {m}" for m in mitigations])
+        
+        fallback_report = (
+            f"### Statistical Diagnostics (Fallback Engine)\n\n"
+            f"* **Threat Level**: **{threat_level}**\n"
+            f"* **Resource Risks**: {'. '.join(risks)}\n"
+            f"* **Suggested Mitigations & Remediation**:\n{mitigations_str}"
+        )
+        return fallback_report
 
 
 # =====================================================================
-# Main Orchestration Loop & 5-Min Rolling Window Strategy
+# Main Orchestration Loop (Standalone CLI Mode)
 # =====================================================================
-def run_agentic_loop(db_manager: DatabaseManager, predictor: SCOMChronosPredictor, interval_sec: int, prediction_length: int):
-    """
-    Main orchestration loop representing the 5-server pilot:
-    1. Ingestion of live SCOM metrics (every 5-minutes)
-    2. Rolling deletion logic maintaining the 2-day FIFO database window
-    3. Live resample-alignment (5-minute rolling window strategy)
-    4. Chronos model inference and storage of predictions
-    """
-    logger.info("Initializing Agentic AI Pulse Agent control loop...")
+def run_standalone_loop(db_manager: DatabaseManager, predictor: SCOMChronosPredictor, interval_sec: int, prediction_length: int):
+    """Orchestrates simulated real-time SCOM metric collection, FIFO pruning, and forecasting."""
+    logger.info("Initializing Agentic AI Pulse Agent standalone control loop...")
     logger.info(f"Execution Interval: {interval_sec}s | Forecast Horizon: {prediction_length} steps")
     
     try:
@@ -393,10 +452,7 @@ def run_agentic_loop(db_manager: DatabaseManager, predictor: SCOMChronosPredicto
                         logger.warning(f"Insufficient history for {server} - {metric}. Skipping prediction.")
                         continue
                     
-                    # --- 5-Minute Rolling Window Strategy (Alignment & Resampling) ---
-                    # Time-series models like Chronos require regularly spaced data.
-                    # Raw SCOM agent streams can arrive out of order, delayed, or contain gaps.
-                    # We cast the raw SQL outputs onto an exact time-series grid.
+                    # 5-Minute Rolling Window Strategy (Alignment & Resampling)
                     df['datetime'] = pd.to_datetime(df['timestamp'], unit='s')
                     df.set_index('datetime', inplace=True)
                     
@@ -406,7 +462,7 @@ def run_agentic_loop(db_manager: DatabaseManager, predictor: SCOMChronosPredicto
                     # Linearly interpolate gaps and forward-fill any remaining NaNs
                     aligned_series = resampled.interpolate(method='linear').ffill().bfill()
                     
-                    # Convert values list for input to Chronos (context window)
+                    # Convert values list for input to Chronos
                     context_data = aligned_series.tolist()
                     
                     # Enforce max context size of 2 days to maintain fixed FIFO complexity
@@ -448,7 +504,7 @@ def run_agentic_loop(db_manager: DatabaseManager, predictor: SCOMChronosPredicto
                 db_manager.insert_forecasts_batch(forecast_inserts)
                 logger.info(f"Generated and archived {len(forecast_inserts)} forecast points to database.")
                 
-                # Print a neat console dashboard of the latest predictions
+                # Print dashboard output
                 print_console_dashboard(live_batch, forecast_inserts)
             
             # Wait for next ingestion interval
@@ -462,7 +518,7 @@ def run_agentic_loop(db_manager: DatabaseManager, predictor: SCOMChronosPredicto
 
 
 def print_console_dashboard(live_batch: List[Tuple[str, str, int, float]], forecasts: List[Tuple[str, str, int, int, float, float, float]]):
-    """Prints a beautiful summary of current SCOM performance metrics and forecasts."""
+    """Prints a beautiful summary of SCOM performance metrics and predictions."""
     print("\n" + "=" * 80)
     print(" SCOM INFRA PULSE AGENT - LIVE DASHBOARD SUMMARY".center(80))
     print("=" * 80)
@@ -477,7 +533,6 @@ def print_console_dashboard(live_batch: List[Tuple[str, str, int, float]], forec
     # Map target p50 forecast values
     forecast_vals = {}
     for server, metric, gen_ts, target_ts, p10, p50, p90 in forecasts:
-        # Just grab the first step (next 5 min forecast) for the dashboard overview
         if server not in forecast_vals:
             forecast_vals[server] = {}
         if metric not in forecast_vals[server]:
@@ -487,22 +542,18 @@ def print_console_dashboard(live_batch: List[Tuple[str, str, int, float]], forec
     print("-" * 80)
     
     for server in PILOT_SERVERS:
-        # CPU
         cpu_live = latest_vals.get(server, {}).get("cpu_utilization", 0.0)
         cpu_f = forecast_vals.get(server, {}).get("cpu_utilization", (0.0, 0.0, 0.0))
         cpu_str = f"{cpu_live:.1f}% -> {cpu_f[1]:.1f}%"
         
-        # MEM
         mem_live = latest_vals.get(server, {}).get("memory_utilization", 0.0)
         mem_f = forecast_vals.get(server, {}).get("memory_utilization", (0.0, 0.0, 0.0))
         mem_str = f"{mem_live:.1f}% -> {mem_f[1]:.1f}%"
         
-        # DISK
         disk_live = latest_vals.get(server, {}).get("disk_io_rate", 0.0)
         disk_f = forecast_vals.get(server, {}).get("disk_io_rate", (0.0, 0.0, 0.0))
         disk_str = f"{disk_live:.1f}M -> {disk_f[1]:.1f}M"
         
-        # Truncate server name for neat column print
         short_srv = server.split(".")[0]
         print(f"{short_srv:<28} | {cpu_str:<18} | {mem_str:<18} | {disk_str}")
         
@@ -510,7 +561,7 @@ def print_console_dashboard(live_batch: List[Tuple[str, str, int, float]], forec
 
 
 # =====================================================================
-# CLI Entrypoint
+# Standalone CLI Block
 # =====================================================================
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="SCOM Infra Pulse Agent: ML-driven metric predictor.")
@@ -565,4 +616,4 @@ if __name__ == "__main__":
     predictor = SCOMChronosPredictor(force_mock=args.mock_chronos)
     
     # Start loop
-    run_agentic_loop(db_mgr, predictor, interval_sec=args.interval, prediction_length=args.prediction_length)
+    run_standalone_loop(db_mgr, predictor, interval_sec=args.interval, prediction_length=args.prediction_length)
